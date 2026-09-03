@@ -1,0 +1,133 @@
+<!-- ─── METAGO SSO GATE ───────────────────────────────────────────────────
+     Injected by auth/inject_sso.py. Do not hand-edit inside index.html —
+     edit this file and re-run the injector, or gen.py will drop your changes.
+     Talks to the MetaGo Central Auth Service; no npm dependency.
+─────────────────────────────────────────────────────────────────────────── -->
+<style id="sso-veil">body > *:not(#sso-screen){visibility:hidden!important}</style>
+<style>
+#sso-screen{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;
+  justify-content:center;flex-direction:column;gap:14px;background:#FFFFFF;
+  font-family:"Geist",ui-sans-serif,system-ui,sans-serif;color:#112125;}
+#sso-screen .sso-mark{width:34px;height:34px;border-radius:9px;
+  background:linear-gradient(135deg,#106278,#4790A3);}
+#sso-screen .sso-msg{font-family:"JetBrains Mono",ui-monospace,monospace;
+  font-size:13px;letter-spacing:0.04em;color:#697479;}
+#sso-screen .sso-err{color:#B8543C;max-width:420px;text-align:center;line-height:1.5;}
+#sso-screen button{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;
+  padding:8px 16px;border-radius:8px;border:1px solid rgba(17,33,37,0.14);
+  background:#F7FAFB;color:#112125;cursor:pointer;}
+#sso-screen button:hover{background:rgba(17,33,37,0.05);}
+</style>
+<div id="sso-screen"><div class="sso-mark"></div><div class="sso-msg">Checking access…</div></div>
+<script>
+(function () {
+  "use strict";
+
+  // ─── CONFIG ────────────────────────────────────────────────────────────
+  var AUTH_ORIGIN = "https://auth.metago.health";
+  var CLIENT_ID   = "__METAGO_CLIENT_ID__";  // this app's registered client id
+
+  // ─── DOM HELPERS ───────────────────────────────────────────────────────
+  var screenEl = document.getElementById("sso-screen");
+
+  function say(text, isError) {
+    if (!screenEl) return;
+    var msg = screenEl.querySelector(".sso-msg");
+    if (msg) {
+      msg.textContent = text;
+      msg.className = isError ? "sso-msg sso-err" : "sso-msg";
+    }
+  }
+
+  function offerRetry(onRetry) {
+    if (!screenEl || screenEl.querySelector("button")) return;
+    var btn = document.createElement("button");
+    btn.textContent = "Try again";
+    btn.onclick = function () { btn.remove(); onRetry(); };
+    screenEl.appendChild(btn);
+  }
+
+  function reveal() {
+    var veil = document.getElementById("sso-veil");
+    if (veil) veil.remove();
+    if (screenEl) { screenEl.remove(); screenEl = null; }
+  }
+
+  function toLogin() {
+    say("Redirecting to sign in…");
+    window.location.href = AUTH_ORIGIN + "/login"
+      + "?client_id=" + encodeURIComponent(CLIENT_ID)
+      + "&return_to=" + encodeURIComponent(window.location.href);
+  }
+
+  // ─── TOKEN ACQUISITION ─────────────────────────────────────────────────
+  // The SSO session is a host-only HttpOnly cookie on the auth origin, so the
+  // request must be cross-origin WITH credentials. The auth service has to
+  // allow this page's origin and send Access-Control-Allow-Credentials: true.
+  function authorize() {
+    return fetch(AUTH_ORIGIN + "/v1/auth/authorize", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID })
+    }).then(function (res) {
+      if (res.status === 401) return { loginRequired: true };
+      if (!res.ok) throw new Error("authorize failed: HTTP " + res.status);
+      return res.json();
+    });
+  }
+
+  // Re-mint before the short-lived token expires so long dashboard sessions
+  // don't die mid-view. Refresh at 80% of lifetime, floor of 60s.
+  function scheduleRefresh(expiresIn) {
+    if (!expiresIn) return;
+    var delay = Math.max(expiresIn * 0.8, 60) * 1000;
+    setTimeout(function () {
+      authorize().then(function (data) {
+        if (data.loginRequired) return toLogin();
+        applyToken(data);
+      }).catch(function (err) {
+        console.warn("[sso] silent refresh failed:", err);
+      });
+    }, delay);
+  }
+
+  function applyToken(data) {
+    var token = data.access_token || data.accessToken;
+    if (!token) throw new Error("authorize returned no access_token");
+    // In memory only — deliberately not localStorage, so the token is not
+    // readable by anything that outlives the tab.
+    window.__METAGO_TOKEN = token;
+    scheduleRefresh(data.expires_in || data.expiresIn);
+    return token;
+  }
+
+  // ─── OPTIONAL: who is signed in ────────────────────────────────────────
+  function loadUser(token) {
+    return fetch(AUTH_ORIGIN + "/v1/auth/userinfo", {
+      headers: { Authorization: "Bearer " + token }
+    }).then(function (res) {
+      return res.ok ? res.json() : null;
+    }).then(function (user) {
+      if (user) window.__METAGO_USER = user;
+      return user;
+    }).catch(function () { return null; });
+  }
+
+  // ─── BOOT ──────────────────────────────────────────────────────────────
+  function start() {
+    authorize().then(function (data) {
+      if (data.loginRequired) return toLogin();
+      var token = applyToken(data);
+      return loadUser(token).then(reveal);
+    }).catch(function (err) {
+      console.error("[sso]", err);
+      say("Could not reach the auth service. " + err.message, true);
+      offerRetry(function () { say("Checking access…"); start(); });
+    });
+  }
+
+  start();
+})();
+</script>
+<!-- ─── END METAGO SSO GATE ──────────────────────────────────────────── -->
